@@ -1,0 +1,186 @@
+import java.io.*;
+import java.nio.file.*;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.stream.Collectors;
+
+/**
+ * Пример Java‑программы, демонстрирующей:
+ *   • чтение/запись CSV‑файла,
+ *   • работу с коллекциями и дженериками,
+ *   • многопоточность,
+ *   • обработку исключений,
+ *   • консольное меню.
+ */
+public class PeopleManager {
+
+    /** Путь к файлу, где хранятся данные о людях. */
+    private static final Path DATA_FILE = Paths.get("people.csv");
+
+    /** Список всех записей, доступный из разных потоков. */
+    private final List<Person> people = new CopyOnWriteArrayList<>();
+
+    /** Пул потоков для фоновых задач. */
+    private final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
+
+    public static void main(String[] args) {
+        new PeopleManager().run();
+    }
+
+    /** Запуск основной логики программы. */
+    private void run() {
+        // 1️⃣ Попытаться загрузить данные из файла (если файл существует)
+        loadFromFile();
+
+        // 2️⃣ Запустить фоновой поток, который будет выводить статистику каждые 5 сек.
+        startStatisticsTask();
+
+        // 3️⃣ Открыть консольное меню
+        try (Scanner scanner = new Scanner(System.in)) {
+            boolean exit = false;
+            while (!exit) {
+                printMenu();
+                System.out.print("Выберите действие: ");
+                String choice = scanner.nextLine().trim();
+
+                switch (choice) {
+                    case "1" -> addPerson(scanner);
+                    case "2" -> removePerson(scanner);
+                    case "3" -> listPeople();
+                    case "4" -> saveToFile();
+                    case "5" -> {
+                        exit = true;
+                        System.out.println("Выход из программы…");
+                    }
+                    default -> System.out.println("Некорректный выбор, попробуйте снова.");
+                }
+            }
+        } finally {
+            // 4️⃣ Остановить фоновой поток и завершить работу пула
+            scheduler.shutdownNow();
+            // Сохранить изменения перед завершением
+            saveToFile();
+        }
+    }
+
+    /** Выводит простое текстовое меню. */
+    private void printMenu() {
+        System.out.println("\n=== Меню управления людьми ===");
+        System.out.println("1. Добавить запись");
+        System.out.println("2. Удалить запись");
+        System.out.println("3. Показать все записи");
+        System.out.println("4. Сохранить в файл");
+        System.out.println("5. Выход");
+    }
+
+    /** Добавляет нового человека в список. */
+    private void addPerson(Scanner scanner) {
+        System.out.print("Имя: ");
+        String name = scanner.nextLine().trim();
+
+        System.out.print("Возраст: ");
+        int age;
+        try {
+            age = Integer.parseInt(scanner.nextLine().trim());
+        } catch (NumberFormatException e) {
+            System.out.println("Возраст должен быть числом.");
+            return;
+        }
+
+        System.out.print("Электронная почта: ");
+        String email = scanner.nextLine().trim();
+
+        Person p = new Person(UUID.randomUUID(), name, age, email);
+        people.add(p);
+        System.out.println("Запись добавлена: " + p);
+    }
+
+    /** Удаляет человека по UUID. */
+    private void removePerson(Scanner scanner) {
+        System.out.print("Введите UUID записи, которую хотите удалить: ");
+        String idStr = scanner.nextLine().trim();
+
+        try {
+            UUID id = UUID.fromString(idStr);
+            boolean removed = people.removeIf(p -> p.id().equals(id));
+            System.out.println(removed ? "Запись удалена." : "Запись с таким UUID не найдена.");
+        } catch (IllegalArgumentException e) {
+            System.out.println("Некорректный формат UUID.");
+        }
+    }
+
+    /** Выводит все текущие записи в консоль. */
+    private void listPeople() {
+        if (people.isEmpty()) {
+            System.out.println("Список пуст.");
+            return;
+        }
+        System.out.println("\n--- Список людей ---");
+        for (Person p : people) {
+            System.out.println(p);
+        }
+    }
+
+    /** Сохраняет текущий список в CSV‑файл. */
+    private void saveToFile() {
+        try (BufferedWriter writer = Files.newBufferedWriter(DATA_FILE)) {
+            for (Person p : people) {
+                writer.write(String.format("%s,%s,%d,%s%n",
+                        p.id(), p.name(), p.age(), p.email()));
+            }
+            System.out.println("Данные успешно сохранены в " + DATA_FILE);
+        } catch (IOException e) {
+            System.err.println("Ошибка при записи в файл: " + e.getMessage());
+        }
+    }
+
+    /** Загружает список из CSV‑файла, если он существует. */
+    private void loadFromFile() {
+        if (!Files.exists(DATA_FILE)) {
+            System.out.println("Файл данных не найден, будет создан новый при сохранении.");
+            return;
+        }
+
+        try (BufferedReader reader = Files.newBufferedReader(DATA_FILE)) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                // Формат: id,name,age,email
+                String[] parts = line.split(",", -1);
+                if (parts.length != 4) continue; // пропускаем некорректные строки
+
+                UUID id = UUID.fromString(parts[0].trim());
+                String name = parts[1].trim();
+                int age = Integer.parseInt(parts[2].trim());
+                String email = parts[3].trim();
+
+                people.add(new Person(id, name, age, email));
+            }
+            System.out.println("Загружено " + people.size() + " записей из " + DATA_FILE);
+        } catch (IOException | IllegalArgumentException e) {
+            System.err.println("Ошибка при чтении файла: " + e.getMessage());
+        }
+    }
+
+    /** Запускает задачу, которая каждые 5 секунд выводит статистику. */
+    private void startStatisticsTask() {
+        Runnable statsTask = () -> {
+            long count = people.size();
+            double avgAge = people.stream()
+                    .mapToInt(Person::age)
+                    .average()
+                    .orElse(0.0);
+            System.out.printf("[Статистика] Записей: %d, Средний возраст: %.1f%n", count, avgAge);
+        };
+        // Первое выполнение сразу, затем каждые 5 сек.
+        scheduler.scheduleAtFixedRate(statsTask, 0, 5, TimeUnit.SECONDS);
+    }
+
+    /** Простой неизменяемый record для хранения данных о человеке. */
+    private record Person(UUID id, String name, int age, String email) {
+        @Override
+        public String toString() {
+            return String.format("ID: %s | Имя: %s | Возраст: %d | Email: %s",
+                    id, name, age, email);
+        }
+    }
+}
